@@ -1,0 +1,955 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Stockify WMS</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .btn-glow {
+      transition: all .2s
+    }
+
+    .btn-glow:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 0 15px rgba(99, 102, 241, .5)
+    }
+
+    /* Print styling to ensure only the invoice content is visible when printing */
+    @media print {
+      body * {
+        visibility: hidden;
+      }
+      #invoice-content, #invoice-content * {
+        visibility: visible;
+      }
+      #invoice-content {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 100%;
+        /* Ensure print layout is clean */
+        margin: 0;
+        padding: 0;
+      }
+      /* Ensure full visibility of the modal content during print */
+      #modal-container {
+        display: block !important;
+        position: static !important;
+      }
+    }
+    
+    /* Custom scrollbar for consistency */
+    .custom-scrollbar::-webkit-scrollbar {
+        width: 8px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+        background: #ccc;
+        border-radius: 4px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+        background: #a9a9a9;
+    }
+  </style>
+</head>
+
+<body class="min-h-screen bg-gray-50 p-4 sm:p-6 font-sans">
+  <div id="app"></div>
+  <script>
+
+// === Backend-sync adapter (auto-inserted) ===
+const BACKEND_URL = "http://localhost:5000";
+const SYNC_KEYS = ['stockify_state_v1','stockify_pending_users_v1','stockify_approved_users_v1'];
+
+(async function(){
+  // Fetch server keys and write into localStorage so original frontend continues to work unchanged.
+  try {
+    for (const k of SYNC_KEYS) {
+      try {
+        const res = await fetch(`${BACKEND_URL}/api/item/${encodeURIComponent(k)}`);
+        if (res.ok) {
+          const val = await res.json();
+          localStorage.setItem(k, JSON.stringify(val));
+        }
+      } catch(e){
+        console.warn('Sync fetch failed for', k, e);
+      }
+    }
+  } catch(e){ console.warn('Initial backend sync failed', e); }
+
+  // Monkey-patch Storage.prototype.setItem and removeItem to push updates to backend for SYNC_KEYS.
+  try {
+    const origSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(k,v){
+      try { origSet.apply(this, [k, v]); } catch(e) {}
+      if (SYNC_KEYS.includes(k)) {
+        try {
+          fetch(`${BACKEND_URL}/api/item/${encodeURIComponent(k)}`, {
+            method: 'POST',
+            headers: {'Content-Type':'application/json'},
+            body: v
+          }).catch(e=>console.warn('push failed', e));
+        } catch(e) {}
+      }
+    };
+    const origRemove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function(k){
+      try { origRemove.apply(this, [k]); } catch(e) {}
+      if (SYNC_KEYS.includes(k)) {
+        try {
+          fetch(`${BACKEND_URL}/api/item/${encodeURIComponent(k)}`, { method: 'DELETE' })
+            .catch(e=>console.warn('del failed', e));
+        } catch(e) {}
+      }
+    };
+  } catch(e){ console.warn('Patching storage failed', e); }
+})();
+// === End adapter ===
+
+
+    const STORAGE_KEY = 'stockify_state_v1',
+      AUTH_KEY = 'stockify_auth_v1',
+      PENDING_USERS_KEY = 'stockify_pending_users_v1',
+      APPROVED_USERS_KEY = 'stockify_approved_users_v1',
+      APP_ID = 'default-stockify-app-id';
+
+    const INITIAL_STATE = {
+      inventory: [
+        { sku: 'SKU-001', name: 'Blue T-Shirt', qty: 120, bin: 'A1', seller: 'Fashion Corp', transportation: 'TC-54321', expiry: new Date(Date.now() + 25 * 86400000).toISOString().split('T')[0], price: 499.00 },
+        { sku: 'SKU-002', name: 'Red Mug', qty: 60, bin: 'B3', seller: 'Home Goods Inc.', transportation: 'TC-98765', expiry: '2025-10-01', price: 250.50 },
+        { sku: 'SKU-003', name: 'Wireless Mouse', qty: 35, bin: 'C2', seller: 'Tech Supplies', transportation: 'TC-11223', expiry: '2026-12-31', price: 1200.00 },
+        { sku: 'SKU-004', name: 'Organic Honey', qty: 50, bin: 'D4', seller: 'Groceries Ltd', transportation: 'TC-44556', expiry: null, price: 350.75 }
+      ],
+      shipments: [
+        // UPDATED: Added createdByUserId for history tracking
+        { id: 'SHIP-' + Date.now(), sku: 'SKU-002', name: 'Red Mug', qty: 10, receiver: 'Jane Smith', destination: '456 Oak Avenue', seller: 'Home Goods Inc.', transportation: 'TC-98765', status: 'Shipped', shipDate: Date.now() - 86400000, deliveryDate: null, paymentStatus: 'Unpaid', createdByUserId: 'Stockify@infosoft.com' } 
+      ],
+      log: [
+        { ts: Date.now(), text: 'Stockify initialized with sample data.', type: 'info' }
+      ]
+    };
+    
+    // --- State Management ---
+    function loadState(key, defaultState = {}) {
+        try {
+            const r = localStorage.getItem(key);
+            if (!r) {
+                if(Object.keys(defaultState).length > 0) localStorage.setItem(key, JSON.stringify(defaultState));
+                return JSON.parse(JSON.stringify(defaultState));
+            }
+            return JSON.parse(r);
+        } catch (e) {
+            if(Object.keys(defaultState).length > 0) localStorage.setItem(key, JSON.stringify(defaultState));
+            return JSON.parse(JSON.stringify(defaultState));
+        }
+    }
+
+    function saveState(state, logText) {
+        const auth = getAuth();
+        const rolePrefix = auth ? `[${auth.role.toUpperCase()}]` : '[SYSTEM]';
+        const st = loadState(STORAGE_KEY, INITIAL_STATE);
+        const logType = logText && logText.startsWith('ERROR') ? 'error' : 'info';
+
+        if (logText) {
+            state.log = [
+                { ts: Date.now(), text: `${rolePrefix} ${logText}`, type: logType, userId: auth ? auth.id : 'system' }, // <--- NEW: Log User ID
+                ...(st.log || [])
+            ].slice(0, 200);
+        }
+
+        const merged = { ...st, ...state };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        renderApp();
+    }
+    
+    // --- Auth & User Management ---
+    function getAuth() { try { return JSON.parse(localStorage.getItem(AUTH_KEY) || 'null'); } catch { return null; } }
+    function setAuth(a) { localStorage.setItem(AUTH_KEY, JSON.stringify(a)); }
+    function clearAuth() { localStorage.removeItem(AUTH_KEY); }
+    function esc(s) { return String(s || '').replaceAll('<', '&lt;').replaceAll('>', '&gt;'); }
+
+    // --- Expiry Logic ---
+    function checkExpiries(inventory) {
+        const today = new Date(); today.setHours(0, 0, 0, 0);
+        const notifications = [], expiredSkus = new Set();
+        inventory.forEach(item => {
+            if (item.expiry) {
+                const expiryDate = new Date(item.expiry);
+                const diffDays = Math.ceil((expiryDate - today) / (1000 * 60 * 60 * 24));
+                if (diffDays <= 0) {
+                    notifications.push({ sku: item.sku, name: item.name, days: diffDays, status: 'expired' });
+                    expiredSkus.add(item.sku);
+                } else if (diffDays <= 30) {
+                    notifications.push({ sku: item.sku, name: item.name, days: diffDays, status: 'expiring' });
+                }
+            }
+        });
+        return { notifications, expiredSkus };
+    }
+
+    // --- UI Rendering ---
+    let isRegistering = false; // Global state for login/register view
+
+    function renderLogin() {
+        document.getElementById('app').innerHTML = `
+<div class="min-h-screen bg-gray-50 flex flex-col justify-center items-center p-4">
+  <div class="max-w-md w-full mx-auto">
+    <div class="flex justify-center mb-8">
+      <div class="flex items-center gap-2"><div class="bg-gradient-to-br from-indigo-600 to-purple-600 p-2 rounded-xl shadow-lg"><svg width="24" height="24"><rect width="24" height="24" fill="white"/></svg></div><h1 class="text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-700 to-purple-700">Stockify</h1></div>
+    </div>
+    <div id="auth-container" class="bg-white p-8 rounded-3xl shadow-2xl border border-gray-100"></div>
+    <footer class="mt-8 text-center text-sm text-gray-500">Stockify: Advanced WMS. Secure Access Portal.</footer>
+  </div>
+</div>`;
+        
+        const authContainer = document.getElementById('auth-container');
+        if (isRegistering) {
+            authContainer.innerHTML = `
+                <h2 class="text-2xl font-bold text-center text-gray-800 mb-2">Register New User</h2>
+                <p class="text-center text-gray-500 mb-8">Submit your details for owner approval.</p>
+                <form id="register-form" class="space-y-4">
+                    <div><label class="text-sm font-medium text-gray-700">Full Name</label><input id="reg-name" type="text" placeholder="John Doe" required class="w-full mt-2 p-3 border rounded-xl"/></div>
+                    <div><label class="text-sm font-medium text-gray-700">Email</label><input id="reg-email" type="email" placeholder="you@example.com" required class="w-full mt-2 p-3 border rounded-xl"/></div>
+                    <div>
+                        <label class="text-sm font-medium text-gray-700">Password (max 8 characters)</label>
+                        <div class="relative mt-2">
+                           <input id="reg-password" type="password" placeholder="Enter password" required maxlength="8" class="w-full p-3 border rounded-xl pr-10"/>
+                           <button type="button" id="toggle-register-password-btn" class="absolute inset-y-0 right-0 px-3 flex items-center text-xl text-gray-600">
+                                <span class="toggle-icon">👁️</span>
+                           </button>
+                        </div>
+                        <p id="password-error" class="text-xs text-red-600 mt-1 hidden">Password must be 8 characters or less.</p>
+                    </div>
+                    <p id="register-message" class="text-sm text-center"></p>
+                    <div><button type="submit" class="w-full mt-2 px-4 py-3 text-lg text-white font-bold rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 btn-glow">Register</button></div>
+                </form>
+                <p class="text-center mt-4 text-sm"><a href="#" id="show-login" class="text-indigo-600 hover:underline">Back to Login</a></p>
+            `;
+        } else {
+            authContainer.innerHTML = `
+                <h2 class="text-2xl font-bold text-center text-gray-800 mb-2">Login</h2>
+                <p class="text-center text-gray-500 mb-8">Enter your credentials to access the WMS.</p>
+                <form id="login-form" class="space-y-6">
+                    <div><label class="text-sm font-medium text-gray-700">ID / Email</label><input id="login-id" type="email" placeholder="Enter your email" required class="w-full mt-2 p-3 border rounded-xl"/></div>
+                    <div>
+                        <label class="text-sm font-medium text-gray-700">Password</label>
+                        <div class="relative mt-2">
+                           <input id="login-password" type="password" placeholder="Enter your password" required class="w-full p-3 border rounded-xl pr-10"/>
+                           <button type="button" id="toggle-password-btn" class="absolute inset-y-0 right-0 px-3 flex items-center text-xl text-gray-600">
+                                <span class="toggle-icon">👁️</span>
+                           </button>
+                        </div>
+                    </div>
+                    <p id="login-error" class="text-sm text-red-600 text-center"></p>
+                    <div><button type="submit" class="w-full mt-2 px-4 py-3 text-lg text-white font-bold rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 btn-glow">Log In</button></div>
+                </form>
+                <p class="text-center mt-6 text-sm">Don't have an account? <a href="#" id="show-register" class="font-semibold text-indigo-600 hover:underline">Register New User</a></p>
+            `;
+        }
+        attachAuthListeners();
+    }
+
+    function renderApp() {
+        const auth = getAuth();
+        if (!auth) { renderLogin(); return; }
+        
+        const state = loadState(STORAGE_KEY, INITIAL_STATE);
+        const pendingUsers = loadState(PENDING_USERS_KEY, []);
+        const { notifications, expiredSkus } = checkExpiries(state.inventory);
+        
+        const totalSkus = state.inventory.length;
+        const totalUnits = state.inventory.reduce((s, it) => s + Number(it.qty), 0);
+        const lowStockCount = state.inventory.filter(it => it.qty < 25).length;
+        const pendingDeliveries = state.shipments.filter(s => s.status === 'Shipped').length;
+        const isOwner = auth.role === 'owner';
+
+        document.getElementById('app').innerHTML = `
+<div class="max-w-7xl mx-auto">
+<header class="flex flex-col sm:flex-row items-start sm:items-center justify-between mb-6 pb-4 border-b-4 border-indigo-200">
+    <div class="flex items-center gap-2">
+        <div class="bg-gradient-to-br from-indigo-600 to-purple-600 p-2 rounded-xl shadow-lg"><svg width="24" height="24" viewBox="0 0 24 24" fill="white"><rect width="24" height="24"/></svg></div>
+        <h1 class="text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-700 to-purple-700">Stockify (${isOwner ? 'Owner' : 'User'})</h1>
+    </div>
+    <div class="flex items-center text-xs text-gray-700 p-2 bg-indigo-50 rounded-xl mt-3 sm:mt-0 shadow-inner">
+        ${isOwner && pendingUsers.length > 0 ? `<span class="mr-3 font-bold text-red-600 bg-red-100 px-2 py-1 rounded-full">${pendingUsers.length} Pending User(s)</span>` : ''}
+        <span class="font-semibold">User:</span> <strong class="break-all text-indigo-800">${esc(auth.id)}</strong> 
+        ${isOwner ? `<button id="manage-users-btn" class="ml-3 px-3 py-2 text-white font-bold text-sm rounded-lg bg-indigo-600 shadow-lg transform transition duration-200 hover:-translate-y-1 btn-glow">Users</button>` : ''}
+        <button id="logout-btn" class="ml-3 px-4 py-2 text-white font-bold text-sm rounded-lg bg-red-600 shadow-lg transform transition duration-200 hover:-translate-y-1 btn-glow">Logout</button>
+    </div>
+</header>
+<main class="grid grid-cols-1 lg:grid-cols-4 gap-6">
+<div class="lg:col-span-3 space-y-6">
+    ${isOwner && notifications.length > 0 ? `
+    <div class="bg-red-100 border-l-4 border-red-500 text-red-700 p-4 rounded-xl shadow-lg" role="alert">
+        <p class="font-bold text-lg">Expiry Alerts (${notifications.length})</p>
+        <ul class="mt-2 list-disc list-inside text-sm">
+            ${notifications.map(n => `<li><strong>${esc(n.sku)}:</strong> ${esc(n.name)} ${n.status === 'expired' ? `expired ${-n.days} days ago` : `expires in ${n.days} days`}.</li>`).join('')}
+        </ul>
+    </div>` : ''}
+
+    ${isOwner && pendingUsers.length > 0 ? `
+    <div class="bg-white p-6 rounded-3xl shadow-2xl border border-gray-100">
+        <h2 class="text-2xl font-bold mb-4 text-gray-800">User Approval Requests</h2>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="text-left text-white bg-gradient-to-r from-yellow-500 to-orange-500"><tr><th class="py-3 px-4">Name</th><th class="py-3 px-4">Email</th><th class="py-3 px-4">Action</th></tr></thead>
+        <tbody id="pending-users-rows">
+            ${pendingUsers.map(user => `
+            <tr class="border-t">
+                <td class="py-3 px-4 font-semibold">${esc(user.name)}</td>
+                <td class="py-3 px-4 text-gray-600">${esc(user.email)}</td>
+                <td class="py-3 px-4 flex gap-2">
+                    <button data-email="${esc(user.email)}" class="approve-user-btn px-3 py-1 bg-green-500 text-white rounded-lg text-xs">✅ Accept</button>
+                    <button data-email="${esc(user.email)}" class="reject-user-btn px-3 py-1 bg-red-500 text-white rounded-lg text-xs">❌ Reject</button>
+                </td>
+            </tr>`).join('')}
+        </tbody></table></div>
+    </div>` : ''}
+
+    <div class="bg-white p-6 rounded-3xl shadow-2xl border border-gray-100">
+        <h2 class="text-2xl font-bold mb-4 text-gray-800">Live Inventory Snapshot</h2>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="text-left text-white bg-gradient-to-r from-indigo-600 to-purple-600"><tr><th class="p-3">SKU</th><th class="p-3">Name</th><th class="p-3 text-right">Qty</th><th class="p-3">Bin</th><th class="p-3 text-right">Price</th><th class="p-3">Expiry</th><th class="p-3">Seller</th><th class="p-3">Transport No.</th><th class="p-3">Action</th></tr></thead><tbody id="inventory-rows"></tbody></table></div>
+    </div>
+    <div class="bg-white p-6 rounded-3xl shadow-2xl border border-gray-100">
+        <h2 class="text-2xl font-bold mb-4 text-gray-800">Outbound Shipments</h2>
+        <div class="overflow-x-auto"><table class="min-w-full text-sm"><thead class="text-left text-white bg-gradient-to-r from-green-600 to-emerald-600"><tr><th>Details</th><th>Receiver</th><th>Creator</th><th>Status</th><th>Payment</th><th>Action</th></tr></thead><tbody id="shipments-rows"></tbody></table></div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        ${isOwner ? `
+        <div class="bg-white p-6 rounded-3xl shadow-2xl border border-blue-100">
+            <h2 class="text-xl font-bold mb-3 text-blue-700">Inbound: Receive New Stock</h2>
+            <form id="form-add-inventory" class="space-y-3"><input id="f-sku" placeholder="SKU Code" required class="w-full p-3 border rounded-xl"/><input id="f-name" placeholder="Product Name" required class="w-full p-3 border rounded-xl"/><input id="f-seller" placeholder="Seller" required class="w-full p-3 border rounded-xl"/><input id="f-transport" placeholder="Transport No." required class="w-full p-3 border rounded-xl"/><div class="flex gap-3"><input placeholder="QTY" id="f-qty" type="number" min="1" required class="w-1/2 p-3 border rounded-xl"/><input placeholder="Bin" id="f-bin" class="w-1/2 p-3 border rounded-xl"/></div><div class="flex gap-3"><input id="f-price" type="number" step="0.01" min="0" placeholder="Unit Price (₹)" required class="w-1/2 p-3 border rounded-xl"/><div class="w-1/2"><label class="text-xs text-gray-500">Expiry (Optional)</label><input id="f-expiry" type="date" class="w-full p-2 border rounded-xl"/></div></div><button class="w-full px-4 py-3 text-white bg-gradient-to-r from-blue-600 to-indigo-600 rounded-xl btn-glow">Receive NEW SKU</button></form>
+        </div>` : ''}
+        <div class="bg-white p-6 rounded-3xl shadow-2xl border border-green-100">
+            <h2 class="text-xl font-bold mb-3 text-green-700">Outbound: Create Shipment</h2>
+            <form id="form-create-shipment" class="space-y-3"><input id="o-sku" placeholder="SKU to Pick" required class="w-full p-3 border rounded-xl"/><div class="relative"><input id="o-qty" type="number" min="1" placeholder="Quantity to Ship" required class="w-full p-3 border rounded-xl"/><p id="available-stock-info" class="text-xs text-indigo-600 font-semibold mt-1 hidden"></p><p id="total-price-info" class="text-xs text-green-700 font-bold mt-1 hidden"></p></div><input id="o-receiver" placeholder="Receiver Name" required class="w-full p-3 border rounded-xl"/><input id="o-destination" placeholder="Destination" required class="w-full p-3 border rounded-xl"/><input id="o-seller" placeholder="Seller Name" required class="w-full p-3 border rounded-xl"/><input id="o-transport" placeholder="Transport Number" required class="w-full p-3 border rounded-xl"/><button class="w-full px-4 py-3 text-white bg-gradient-to-r from-green-500 to-emerald-600 rounded-xl btn-glow">Pick & Ship Order</button></form>
+        </div>
+    </div>
+    ${isOwner ? `<div class="bg-white p-6 rounded-3xl shadow-2xl border border-yellow-200"><h2 class="text-xl font-bold mb-3 text-yellow-700">Manual Stock Adjustment</h2><form id="form-adjust-stock" class="flex gap-3"><input id="a-sku" placeholder="SKU" required class="p-3 border rounded-xl flex-grow"/><input id="a-qty" type="number" placeholder="Qty Change (+/-)" required class="p-3 border rounded-xl"/><button class="px-4 py-3 bg-yellow-500 text-white rounded-xl btn-glow">Update Stock</button></form></div>` : ''}
+</div>
+<aside class="lg:col-span-1 space-y-6">
+    <div class="bg-white p-6 rounded-3xl shadow-2xl border border-indigo-200"><h3 class="font-bold text-indigo-700 mb-3">Warehouse Stats</h3><div><div class="flex justify-between border-b py-2"><span>Unique SKUs</span><strong>${totalSkus}</strong></div><div class="flex justify-between border-b py-2"><span>Total Units</span><strong>${totalUnits}</strong></div><div class="flex justify-between border-b py-2"><span>Pending Deliveries</span><strong>${pendingDeliveries}</strong></div><div class="flex justify-between pt-2"><span>Low Stock (<25)</span><strong>${lowStockCount}</strong></div></div></div>
+    <div class="bg-white p-6 rounded-3xl shadow-2xl border"><h3 class="font-bold mb-3">Activity Log</h3><div id="log-entries" class="max-h-80 overflow-y-auto text-sm bg-gray-50 p-3 rounded-xl border custom-scrollbar"></div>${isOwner ? `<div class="mt-4"><button id="reset-btn" class="w-full px-3 py-2 border border-red-300 bg-red-50 text-red-700 rounded-xl">Reset All Data</button></div>` : ''}</div>
+</aside>
+</main>
+<div id="modal-backdrop" class="fixed inset-0 bg-black bg-opacity-60 hidden z-40"></div>
+<div id="modal-container" class="fixed inset-0 hidden z-50 flex items-center justify-center p-4"></div>
+<footer class="mt-12 text-center text-sm text-gray-500">Stockify WMS. App ID: ${APP_ID}.</footer></div>`;
+        attachAppListeners();
+    }
+    
+    // --- UI Helpers ---
+    function showModal(content) {
+        document.getElementById('modal-backdrop').classList.remove('hidden');
+        const modalContainer = document.getElementById('modal-container');
+        modalContainer.innerHTML = content;
+        modalContainer.classList.remove('hidden');
+    }
+
+    function hideModal() {
+        document.getElementById('modal-backdrop').classList.add('hidden');
+        const modalContainer = document.getElementById('modal-container');
+        modalContainer.classList.add('hidden');
+        modalContainer.innerHTML = '';
+    }
+
+    // --- Event Listener Attachment ---
+    function attachAuthListeners() {
+        if(isRegistering) {
+            document.getElementById('register-form').addEventListener('submit', handleRegistration);
+            document.getElementById('show-login').addEventListener('click', (e) => { e.preventDefault(); isRegistering = false; renderLogin(); });
+            
+            const regToggleBtn = document.getElementById('toggle-register-password-btn');
+            const regPasswordInput = document.getElementById('reg-password');
+            const regToggleIcon = regToggleBtn.querySelector('.toggle-icon');
+
+            regToggleBtn.addEventListener('click', () => {
+                if (regPasswordInput.type === 'password') {
+                    regPasswordInput.type = 'text';
+                    regToggleIcon.textContent = '🙈';
+                } else {
+                    regPasswordInput.type = 'password';
+                    regToggleIcon.textContent = '👁️';
+                }
+            });
+
+            const pwInput = document.getElementById('reg-password');
+            const pwError = document.getElementById('password-error');
+            pwInput.addEventListener('input', () => {
+                if (pwInput.value.length > 8) {
+                    pwError.classList.remove('hidden');
+                } else {
+                    pwError.classList.add('hidden');
+                }
+            });
+        } else {
+            document.getElementById('login-form').addEventListener('submit', handleLogin);
+            document.getElementById('show-register').addEventListener('click', (e) => { e.preventDefault(); isRegistering = true; renderLogin(); });
+        
+            const toggleBtn = document.getElementById('toggle-password-btn');
+            const passwordInput = document.getElementById('login-password');
+            const toggleIcon = toggleBtn.querySelector('.toggle-icon');
+
+            toggleBtn.addEventListener('click', () => {
+                if (passwordInput.type === 'password') {
+                    passwordInput.type = 'text';
+                    toggleIcon.textContent = '🙈';
+                } else {
+                    passwordInput.type = 'password';
+                    toggleIcon.textContent = '👁️';
+                }
+            });
+        }
+    }
+
+    function attachAppListeners() {
+        const auth = getAuth();
+        const isOwner = auth.role === 'owner';
+        
+        document.getElementById('logout-btn').addEventListener('click', () => { clearAuth(); renderApp(); });
+        document.getElementById('form-create-shipment').addEventListener('submit', handleCreateShipment);
+        
+        const state = loadState(STORAGE_KEY, INITIAL_STATE);
+        const { expiredSkus } = checkExpiries(state.inventory);
+
+        // Render Inventory Table
+        document.getElementById('inventory-rows').innerHTML = state.inventory.map(it => `<tr class="border-t ${expiredSkus.has(it.sku) ? 'bg-red-50' : ''}">
+            <td class="py-3 px-4 font-semibold text-indigo-700">${esc(it.sku)}</td><td class="p-3">${esc(it.name)}</td><td class="p-3 text-right"><span class="${it.qty <= 25 ? 'text-red-700 font-bold' : 'text-green-700'}">${it.qty}</span></td><td class="p-3">${esc(it.bin) || 'N/A'}</td><td class="p-3 text-right font-semibold">₹${(it.price || 0).toFixed(2)}</td><td class="p-3 ${expiredSkus.has(it.sku) ? 'text-red-700 font-bold' : ''}">${it.expiry || 'N/A'}</td><td class="p-3 text-gray-600">${esc(it.seller)}</td><td class="p-3 font-mono text-gray-500 text-xs">${esc(it.transportation)}</td>
+            <td class="p-3">${isOwner ? `<div class="flex gap-2"><button data-sku="${esc(it.sku)}" class="edit-sku-btn text-xs text-blue-500 hover:underline">Edit</button><button data-sku="${esc(it.sku)}" class="delete-sku-btn text-xs text-red-500 hover:underline">Delete</button></div>` : 'N/A'}</td></tr>`).join('');
+        
+        // Render Shipments Table (UPDATED to show Creator)
+        document.getElementById('shipments-rows').innerHTML = state.shipments.map(s => {
+            const paymentBadge = s.paymentStatus === 'Paid' 
+                ? `<span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-green-100 text-green-700">Paid</span>`
+                : `<span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-yellow-100 text-yellow-700">Unpaid</span>`;
+
+            const actionButton = s.status === 'Shipped' 
+                ? `<button data-id="${esc(s.id)}" class="mark-deliver-btn px-3 py-1 bg-blue-500 text-white rounded-lg text-xs">Mark Delivered</button>` 
+                : '';
+            
+            const payNowButton = (getAuth().role === 'user' && s.paymentStatus === 'Unpaid')
+                ? `<button data-id="${esc(s.id)}" class="pay-now-btn ml-2 px-3 py-1 bg-indigo-500 text-white rounded-lg text-xs">Pay Now</button>`
+                : '';
+
+            return `<tr class="border-t">
+                <td class="py-3 px-4"><div class="font-semibold text-green-800">${esc(s.sku)} x${s.qty}</div><div class="text-gray-600">${esc(s.name)}</div></td>
+                <td class="px-4"><div class="font-semibold">${esc(s.receiver)}</div><div class="text-gray-500">${esc(s.destination)}</div></td>
+                <td class="px-4 font-mono text-xs break-all">${esc(s.createdByUserId || 'N/A')}</td>
+                <td class="px-4">${esc(s.status)}<div class="text-xs text-gray-500">${s.status === 'Delivered' ? new Date(s.deliveryDate).toLocaleString() : new Date(s.shipDate).toLocaleString()}</div></td>
+                <td class="px-4">${paymentBadge}</td>
+                <td class="px-4 flex items-center gap-1">${actionButton} ${payNowButton}</td>
+            </tr>`;
+        }).join('');
+        document.querySelectorAll('.mark-deliver-btn').forEach(b => b.addEventListener('click', handleMarkDelivered));
+        document.querySelectorAll('.pay-now-btn').forEach(b => b.addEventListener('click', handlePayNowFromTable));
+
+        
+        // Render Logs (NEW: Check for userId in logs)
+        document.getElementById('log-entries').innerHTML = state.log.map(entry => `<div class="py-2 border-b"><div class="text-xs text-gray-500">${new Date(entry.ts).toLocaleTimeString()} (${esc(entry.userId || 'system')})</div><div class="text-gray-800">${esc(entry.text)}</div></div>`).join('');
+
+        if (isOwner) {
+            document.getElementById('form-add-inventory')?.addEventListener('submit', handleAddInventory);
+            document.getElementById('form-adjust-stock')?.addEventListener('submit', handleAdjustStock);
+            document.getElementById('manage-users-btn')?.addEventListener('click', showUsersListModal); // <--- NEW: Users Button Listener
+
+            document.getElementById('reset-btn')?.addEventListener('click', () => { 
+                const confirmationContent = `<div class="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-left"><h3 class="text-lg font-bold text-gray-800 mb-4">Confirm Data Reset</h3><p class="text-gray-600 mb-6">Are you sure you want to delete ALL data (Inventory, Shipments, Users)? This cannot be undone.</p><div class="flex justify-end gap-3"><button onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Cancel</button><button id="confirm-reset-btn" class="px-4 py-2 bg-red-600 text-white rounded-lg">Reset All</button></div></div>`;
+                showModal(confirmationContent);
+                document.getElementById('confirm-reset-btn').addEventListener('click', () => { 
+                    localStorage.removeItem(STORAGE_KEY); 
+                    localStorage.removeItem(PENDING_USERS_KEY); 
+                    localStorage.removeItem(APPROVED_USERS_KEY); 
+                    hideModal();
+                    renderApp(); 
+                });
+            });
+            document.querySelectorAll('.delete-sku-btn').forEach(b => b.addEventListener('click', handleDeleteSku));
+            document.querySelectorAll('.edit-sku-btn').forEach(b => b.addEventListener('click', (e) => showEditModal(e.target.dataset.sku)));
+            document.querySelectorAll('.approve-user-btn').forEach(b => b.addEventListener('click', (e) => handleUserApproval(e.target.dataset.email, true)));
+            document.querySelectorAll('.reject-user-btn').forEach(b => b.addEventListener('click', (e) => handleUserApproval(e.target.dataset.email, false)));
+        }
+
+        const skuInputs = [document.getElementById('o-sku'), document.getElementById('a-sku'), document.getElementById('f-sku')];
+        skuInputs.forEach(input => input?.addEventListener('input', (e) => { e.target.value = e.target.value.toUpperCase(); }));
+        
+        const outboundSkuInput = document.getElementById('o-sku');
+        const outboundQtyInput = document.getElementById('o-qty');
+        const updateShipmentInfo = () => {
+            const sku = outboundSkuInput.value.trim().toUpperCase();
+            const qty = Number(outboundQtyInput.value);
+            const stockInfoEl = document.getElementById('available-stock-info');
+            const priceInfoEl = document.getElementById('total-price-info');
+            const item = loadState(STORAGE_KEY, INITIAL_STATE).inventory.find(i => i.sku === sku);
+            if (item) {
+                stockInfoEl.textContent = `Available Quantity: ${item.qty}`;
+                stockInfoEl.classList.remove('hidden');
+                if (qty > 0 && item.price) {
+                    priceInfoEl.textContent = `Total Price: ₹${(qty * item.price).toFixed(2)}`;
+                    priceInfoEl.classList.remove('hidden');
+                } else { priceInfoEl.classList.add('hidden'); }
+            } else {
+                stockInfoEl.classList.add('hidden');
+                priceInfoEl.classList.add('hidden');
+            }
+        };
+        outboundSkuInput?.addEventListener('input', updateShipmentInfo);
+        outboundQtyInput?.addEventListener('input', updateShipmentInfo);
+    }
+    
+    // --- Event Handlers (Auth) ---
+    function handleLogin(e) { e.preventDefault(); const id = document.getElementById('login-id').value.trim(); const pw = document.getElementById('login-password').value; const errorEl = document.getElementById('login-error'); const ownerCreds = { id: 'Stockify@infosoft.com', pw: 'fight-club01' }; if (id.toLowerCase() === ownerCreds.id.toLowerCase() && pw === ownerCreds.pw) { setAuth({ id, role: 'owner', loggedAt: Date.now() }); renderApp(); return; } const approvedUsers = loadState(APPROVED_USERS_KEY, []); const approvedUser = approvedUsers.find(u => u.email === id && u.password === pw); if (approvedUser) { setAuth({ id: approvedUser.email, role: 'user', loggedAt: Date.now() }); renderApp(); return; } const pendingUsers = loadState(PENDING_USERS_KEY, []); if (pendingUsers.some(u => u.email === id)) { errorEl.textContent = 'Your account is pending approval.'; return; } errorEl.textContent = 'Invalid credentials. Please try again.'; }
+    
+    // UPDATED: Added registeredAt timestamp
+    function handleRegistration(e) { e.preventDefault(); const name = document.getElementById('reg-name').value.trim(); const email = document.getElementById('reg-email').value.trim().toLowerCase(); const password = document.getElementById('reg-password').value; const msgEl = document.getElementById('register-message'); if (password.length > 8) { msgEl.textContent = 'Password cannot exceed 8 characters.'; msgEl.className = 'text-sm text-center text-red-600'; return; } const pendingUsers = loadState(PENDING_USERS_KEY, []); const approvedUsers = loadState(APPROVED_USERS_KEY, []); if (pendingUsers.some(u => u.email === email) || approvedUsers.some(u => u.email === email)) { msgEl.textContent = 'This email is already registered.'; msgEl.className = 'text-sm text-center text-red-600'; return; } pendingUsers.push({ name, email, password, status: 'pending', registeredAt: Date.now() }); localStorage.setItem(PENDING_USERS_KEY, JSON.stringify(pendingUsers)); msgEl.textContent = 'Registration submitted for approval.'; msgEl.className = 'text-sm text-center text-green-600'; document.getElementById('register-form').reset(); }
+    
+    // UPDATED: Handle registeredAt transfer
+    function handleUserApproval(email, isApproved) { let pendingUsers = loadState(PENDING_USERS_KEY, []); const userToProcess = pendingUsers.find(u => u.email === email); if (!userToProcess) return; pendingUsers = pendingUsers.filter(u => u.email !== email); localStorage.setItem(PENDING_USERS_KEY, JSON.stringify(pendingUsers)); if (isApproved) { const approvedUsers = loadState(APPROVED_USERS_KEY, []); approvedUsers.push({ name: userToProcess.name, email: userToProcess.email, password: userToProcess.password, role: 'user', registeredAt: userToProcess.registeredAt }); localStorage.setItem(APPROVED_USERS_KEY, JSON.stringify(approvedUsers)); saveState({}, `Approved new user: ${email}`); } else { saveState({}, `Rejected new user: ${email}`); } }
+    
+    // --- Core App Logic Handlers ---
+    
+    // MODIFIED: Added createdByUserId to newShipData
+    function handleCreateShipment(e) { 
+        e.preventDefault(); 
+        const sku = document.getElementById('o-sku').value.trim().toUpperCase(); 
+        const qty = Number(document.getElementById('o-qty').value); 
+        const receiver = document.getElementById('o-receiver').value.trim(); 
+        const dest = document.getElementById('o-destination').value.trim(); 
+        const seller = document.getElementById('o-seller').value.trim(); 
+        const transport = document.getElementById('o-transport').value.trim(); 
+        
+        const st = loadState(STORAGE_KEY, INITIAL_STATE); 
+        const item = st.inventory.find(i => i.sku === sku); 
+        
+        if (!item) return saveState(st, `ERROR: Order failed: ${sku} not found.`); 
+        if (qty <= 0) return saveState(st, `ERROR: Order failed for ${sku}. Quantity must be > 0.`); 
+        if (item.qty < qty) return saveState(st, `ERROR: Order failed for ${sku}. Insufficient stock. Req: ${qty}, Avail: ${item.qty}`); 
+        if (!receiver || !dest || !seller || !transport) return saveState(st, `ERROR: Order failed for ${sku}. All shipment fields are required.`); 
+        
+        const auth = getAuth();
+        
+        // Create the new shipment object data (ready for finalization)
+        const newShipData = { 
+            id: `SHIP-${Date.now()}`, 
+            sku, qty, 
+            name: item.name, 
+            receiver, 
+            destination: dest, 
+            seller, 
+            transportation: transport, 
+            shipDate: Date.now(), 
+            deliveryDate: null, 
+            createdByUserId: auth.id, // <--- NEW: Track creator
+        }; 
+
+        e.target.reset(); 
+        document.getElementById('available-stock-info').classList.add('hidden'); 
+        document.getElementById('total-price-info').classList.add('hidden'); 
+        
+        showOrderConfirmationModal(newShipData);
+    }
+    
+    // NEW: Order Confirmation Prompt
+    const showOrderConfirmationModal = (newShipData) => {
+        const item = loadState(STORAGE_KEY, INITIAL_STATE).inventory.find(i => i.sku === newShipData.sku);
+        const unitPrice = item ? item.price : 0;
+        const totalPrice = newShipData.qty * unitPrice;
+        
+        const content = `
+            <div class="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-left">
+                <h3 class="text-xl font-bold text-gray-800 mb-4">Confirm Shipment</h3>
+                <p class="text-gray-600 mb-6">Are you sure you want to confirm this order for <strong>${newShipData.qty} x ${esc(newShipData.name)}</strong> (Total: ₹${totalPrice.toFixed(2)})?</p>
+                <div class="flex justify-end gap-3">
+                    <button onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Cancel</button>
+                    <button id="confirm-order-btn" class="px-4 py-2 bg-green-600 text-white rounded-lg btn-glow">Yes, Confirm Order</button>
+                </div>
+            </div>`;
+
+        showModal(content);
+        
+        document.getElementById('confirm-order-btn').addEventListener('click', () => {
+            hideModal();
+            finalizeOrder(newShipData);
+        });
+    };
+
+    // NEW: Finalize the order (perform stock reduction and save)
+    const finalizeOrder = (newShipData) => {
+        const st = loadState(STORAGE_KEY, INITIAL_STATE);
+        
+        const item = st.inventory.find(i => i.sku === newShipData.sku); 
+        if (!item || item.qty < newShipData.qty) {
+            return saveState(st, `ERROR: Finalization failed for ${newShipData.sku}. Stock level changed or item removed.`); 
+        }
+
+        const nextInv = st.inventory.map(it => it.sku === newShipData.sku ? { ...it, qty: it.qty - newShipData.qty } : it); 
+
+        const initialShip = { 
+            ...newShipData, 
+            status: 'Shipped', 
+            paymentStatus: 'Unpaid'
+        };
+
+        const nextShipments = [initialShip, ...st.shipments];
+        
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({...st, inventory: nextInv, shipments: nextShipments}));
+        saveState({}, `Order confirmed and stock reserved for ${initialShip.sku} x${initialShip.qty}.`);
+        
+        const auth = getAuth();
+        if (auth && auth.role === 'user') {
+            showPaymentSelectionModal(initialShip);
+        } else {
+            showInvoiceModal(initialShip);
+        }
+    };
+    
+    function handleMarkDelivered(e) { 
+        const id = e.target.dataset.id; 
+        const st = loadState(STORAGE_KEY, INITIAL_STATE); 
+        const shipment = st.shipments.find(s => s.id === id); 
+        if (!shipment) return; 
+        const nextShip = st.shipments.map(s => s.id === id ? { ...s, status: 'Delivered', deliveryDate: Date.now() } : s); 
+        saveState({ shipments: nextShip }, `Delivery confirmation: ${shipment.qty} x ${shipment.sku} to ${shipment.receiver}`); 
+    }
+    function handleAddInventory(e) { e.preventDefault(); const sku = document.getElementById('f-sku').value.trim().toUpperCase(); const name = document.getElementById('f-name').value.trim(); const seller = document.getElementById('f-seller').value.trim(); const transport = document.getElementById('f-transport').value.trim(); const qty = Number(document.getElementById('f-qty').value); const bin = document.getElementById('f-bin').value.trim().toUpperCase() || null; const price = parseFloat(document.getElementById('f-price').value); const expiry = document.getElementById('f-expiry').value || null; if (!sku || !name || !seller || !transport || qty <= 0 || price < 0) return alert('Please fill all fields correctly'); const st = loadState(STORAGE_KEY, INITIAL_STATE); if (st.inventory.some(i => i.sku === sku)) return saveState(st, `ERROR: SKU ${sku} already exists. Use Edit or Adjust Stock.`); const newItem = { sku, name, qty, bin, seller, transportation: transport, expiry, price }; saveState({ inventory: [...st.inventory, newItem] }, `NEW Product received: ${qty} x ${sku}`); e.target.reset(); }
+    function handleAdjustStock(e) { e.preventDefault(); const sku = document.getElementById('a-sku').value.trim().toUpperCase(); const qty = Number(document.getElementById('a-qty').value); const st = loadState(STORAGE_KEY, INITIAL_STATE); const item = st.inventory.find(i => i.sku === sku); if (!item) return saveState(st, `ERROR: Adjustment failed for ${sku}. SKU not found.`); if (item.qty + qty < 0) return saveState(st, `ERROR: Insufficient stock for ${sku}. Cannot adjust by ${qty}.`); const nextInv = st.inventory.map(it => it.sku === sku ? { ...it, qty: it.qty + qty } : it); saveState({ inventory: nextInv }, `Stock adjusted: ${qty > 0 ? '+' : ''}${qty} x ${sku}`); e.target.reset(); }
+    function handleDeleteSku(e) { const sku = e.target.dataset.sku; const content = `<div class="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-left"><h3 class="text-lg font-bold text-gray-800 mb-4">Confirm Deletion</h3><p class="text-gray-600 mb-6">Are you sure you want to delete SKU: <strong>${esc(sku)}</strong>? This action cannot be undone.</p><div class="flex justify-end gap-3"><button onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Cancel</button><button id="confirm-delete-btn" class="px-4 py-2 bg-red-600 text-white rounded-lg">Delete</button></div></div>`; showModal(content); document.getElementById('confirm-delete-btn').addEventListener('click', () => { const st = loadState(STORAGE_KEY, INITIAL_STATE); const nextInv = st.inventory.filter(it => it.sku !== sku); saveState({ inventory: nextInv }, `SKU Deleted: ${sku}`); hideModal(); }); }
+    function showEditModal(sku) { const item = loadState(STORAGE_KEY, INITIAL_STATE).inventory.find(i => i.sku === sku); if (!item) return; const content = `<div class="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 text-left"><h3 class="text-xl font-bold mb-6">Edit SKU: ${esc(item.sku)}</h3><form id="form-edit-sku" class="space-y-3"><input type="hidden" id="e-sku" value="${esc(item.sku)}"><div class="grid grid-cols-2 gap-3"><div><label class="text-sm font-medium">Name</label><input id="e-name" value="${esc(item.name)}" required class="w-full p-2 border rounded-lg mt-1"></div><div><label class="text-sm font-medium">Price (₹)</label><input id="e-price" type="number" step="0.01" min="0" value="${item.price || 0}" required class="w-full p-2 border rounded-lg mt-1"></div></div><div><label class="text-sm font-medium">Seller</label><input id="e-seller" value="${esc(item.seller)}" required class="w-full p-2 border rounded-lg mt-1"></div><div><label class="text-sm font-medium">Transport No.</label><input id="e-transport" value="${esc(item.transportation)}" required class="w-full p-2 border rounded-lg mt-1"></div><div class="flex justify-end gap-3 mt-6"><button type="button" onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Cancel</button><button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-lg">Save Changes</button></div></form></div>`; showModal(content); document.getElementById('form-edit-sku').addEventListener('submit', handleUpdateSku); }
+    function handleUpdateSku(e) { e.preventDefault(); const sku = document.getElementById('e-sku').value; const updatedData = { name: document.getElementById('e-name').value, price: parseFloat(document.getElementById('e-price').value), seller: document.getElementById('e-seller').value, transportation: document.getElementById('e-transport').value }; const st = loadState(STORAGE_KEY, INITIAL_STATE); const nextInv = st.inventory.map(it => it.sku === sku ? { ...it, ...updatedData } : it); saveState({ inventory: nextInv }, `SKU Updated: ${sku}`); hideModal(); }
+    
+    // --- PAYMENT/INVOICE LOGIC ---
+
+    const getItemPrice = (sku) => { 
+        const item = loadState(STORAGE_KEY, INITIAL_STATE).inventory.find(i => i.sku === sku);
+        return item ? item.price : 0;
+    };
+
+    const showPaymentSelectionModal = (shipment) => { 
+        const unitPrice = getItemPrice(shipment.sku);
+        const totalPrice = shipment.qty * unitPrice;
+
+        const content = `
+            <div class="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 text-left">
+                <h3 class="text-2xl font-bold text-gray-800 mb-2">Order ${esc(shipment.id)}</h3>
+                <p class="text-lg text-green-700 font-semibold mb-6">Grand Total: ₹${totalPrice.toFixed(2)}</p>
+
+                <div class="space-y-4">
+                    <button id="pay-online-btn" 
+                        class="w-full px-4 py-3 text-white font-bold rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 btn-glow text-lg shadow-lg">
+                        💳 Pay Online Now (Mock Success)
+                    </button>
+                    <button id="pay-later-btn" 
+                        class="w-full px-4 py-3 text-gray-700 font-bold rounded-xl bg-gray-100 border-2 border-gray-300 hover:bg-gray-200 transition text-lg">
+                        📦 Pay Later (Cash on Delivery)
+                    </button>
+                </div>
+                
+                <p class="text-xs text-gray-500 mt-4 text-center">
+                    (Online payment demo: Simulates a successful Razorpay/UPI transaction.)
+                </p>
+                
+                <div class="flex justify-end mt-6">
+                </div>
+            </div>`;
+        
+        showModal(content);
+        
+        document.getElementById('pay-online-btn').addEventListener('click', () => handleOnlinePayment(shipment.id, totalPrice));
+        document.getElementById('pay-later-btn').addEventListener('click', () => handlePayLater(shipment.id));
+    };
+
+    const handlePayNowFromTable = (e) => { 
+        const id = e.target.dataset.id;
+        const st = loadState(STORAGE_KEY, INITIAL_STATE);
+        const shipment = st.shipments.find(s => s.id === id);
+        if (shipment) {
+            showPaymentSelectionModal(shipment);
+        }
+    }
+    
+    const handleOnlinePayment = (shipmentId, amount) => { 
+        const payOnlineBtn = document.getElementById('pay-online-btn');
+        const originalText = payOnlineBtn.innerHTML;
+        payOnlineBtn.innerHTML = 'Processing Payment...';
+        payOnlineBtn.disabled = true;
+
+        setTimeout(() => {
+            const paymentSuccessful = true;
+            
+            payOnlineBtn.innerHTML = originalText;
+            payOnlineBtn.disabled = false;
+
+            if (paymentSuccessful) {
+                const st = loadState(STORAGE_KEY, INITIAL_STATE);
+                const updatedShipment = st.shipments.find(s => s.id === shipmentId);
+
+                const nextShip = st.shipments.map(s => 
+                    s.id === shipmentId 
+                    ? { ...s, paymentStatus: 'Paid' } 
+                    : s
+                );
+                
+                updatedShipment.paymentStatus = 'Paid';
+
+                saveState({ shipments: nextShip }, `Payment received (Online): ₹${amount.toFixed(2)} for ${updatedShipment.sku}. Order ready for delivery.`);
+                
+                hideModal();
+                showInvoiceModal(updatedShipment);
+            } else {
+                showModal(`<div class="bg-white p-6 rounded-2xl shadow-2xl max-w-sm w-full"><p class="text-red-600 font-bold mb-4">Payment Failed</p><p class="text-gray-700 mb-6">The transaction could not be completed. Please try again or choose Pay Later.</p><button onclick="hideModal()" class="w-full px-4 py-2 bg-red-100 text-red-700 rounded-lg">Close</button></div>`);
+            }
+        }, 1500);
+    };
+
+    const handlePayLater = (shipmentId) => { 
+        const st = loadState(STORAGE_KEY, INITIAL_STATE);
+        const updatedShipment = st.shipments.find(s => s.id === shipmentId);
+
+        const nextShip = st.shipments.map(s => 
+            s.id === shipmentId 
+            ? { ...s, paymentStatus: 'Unpaid' } 
+            : s
+        );
+
+        updatedShipment.paymentStatus = 'Unpaid';
+        
+        saveState({ shipments: nextShip }, `Order created (COD): ${updatedShipment.sku} x${updatedShipment.qty}. Payment pending.`);
+        
+        hideModal();
+        showInvoiceModal(updatedShipment);
+    };
+
+    const showInvoiceModal = (shipment) => { 
+        const item = loadState(STORAGE_KEY, INITIAL_STATE).inventory.find(i => i.sku === shipment.sku); 
+        const unitPrice = item ? item.price : 0; 
+        const totalPrice = shipment.qty * unitPrice; 
+        const paymentIndicator = shipment.paymentStatus === 'Paid' 
+            ? `<span class="text-green-600 font-bold">PAID</span>`
+            : `<span class="text-yellow-600 font-bold">UNPAID (COD)</span>`;
+
+        const content = `
+            <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full text-left">
+                <div id="invoice-content" class="p-8">
+                    <h2 class="text-3xl font-bold text-center mb-2 text-indigo-700">INVOICE</h2>
+                    <p class="text-center text-gray-500 mb-6">Order ID: ${esc(shipment.id)}</p>
+                    
+                    <div class="grid grid-cols-2 gap-8 mb-8">
+                        <div class="text-sm">
+                            <strong class="block text-gray-700">Billed To:</strong>
+                            <p>${esc(shipment.receiver)}</p>
+                            <p>${esc(shipment.destination)}</p>
+                        </div>
+                        <div class="text-sm text-right">
+                            <strong class="block text-gray-700">Invoice Date:</strong>
+                            <p>${new Date(shipment.shipDate).toLocaleString()}</p>
+                            <strong class="block text-gray-700 mt-2">Payment Status:</strong>
+                            <p>${paymentIndicator}</p>
+                        </div>
+                    </div>
+                    
+                    <table class="w-full text-sm mb-8 border-collapse">
+                        <thead class="bg-gray-100">
+                            <tr>
+                                <th class="p-2 text-left border-b border-gray-300">SKU</th>
+                                <th class="p-2 text-left border-b border-gray-300">Product</th>
+                                <th class="p-2 text-right border-b border-gray-300">Qty</th>
+                                <th class="p-2 text-right border-b border-gray-300">Unit Price</th>
+                                <th class="p-2 text-right border-b border-gray-300">Total</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr class="border-b border-gray-200">
+                                <td class="p-2">${esc(shipment.sku)}</td>
+                                <td class="p-2">${esc(shipment.name)}</td>
+                                <td class="p-2 text-right">${shipment.qty}</td>
+                                <td class="p-2 text-right">₹${unitPrice.toFixed(2)}</td>
+                                <td class="p-2 text-right font-semibold">₹${totalPrice.toFixed(2)}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    
+                    <div class="text-right">
+                        <p class="text-gray-600">Subtotal: ₹${totalPrice.toFixed(2)}</p>
+                        <h3 class="text-xl font-bold mt-2 text-indigo-700">Grand Total: ₹${totalPrice.toFixed(2)}</h3>
+                    </div>
+                </div>
+                
+                <div class="bg-gray-50 p-4 rounded-b-2xl flex justify-end gap-3">
+                    <button onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Close</button>
+                    <button id="download-invoice-btn" class="px-4 py-2 bg-green-600 text-white rounded-lg btn-glow">Download Invoice (Text)</button>
+                    <button id="print-invoice-btn" class="px-4 py-2 bg-indigo-600 text-white rounded-lg btn-glow">Print Invoice</button>
+                </div>
+            </div>`; 
+            
+        showModal(content); 
+        document.getElementById('print-invoice-btn').addEventListener('click', handlePrintInvoice); 
+        document.getElementById('download-invoice-btn').addEventListener('click', () => handleDownloadInvoice(shipment, unitPrice)); 
+    };
+    
+    const handlePrintInvoice = () => { window.print(); }; 
+    
+    const handleDownloadInvoice = (shipment, unitPrice) => { 
+        const totalPrice = shipment.qty * unitPrice; 
+        const invoiceText = `
+INVOICE (Stockify WMS)
+-----------------------------------------
+Order ID: ${shipment.id}
+Date: ${new Date(shipment.shipDate).toLocaleString()}
+
+Billed To:
+${shipment.receiver}
+${shipment.destination}
+
+Payment Status: ${shipment.paymentStatus}
+
+--- ORDER DETAILS ---
+SKU: ${shipment.sku}
+Product: ${shipment.name}
+Quantity: ${shipment.qty}
+Unit Price: Rs.${unitPrice.toFixed(2)}
+Total: Rs.${totalPrice.toFixed(2)}
+-----------------------------------------
+GRAND TOTAL: Rs.${totalPrice.toFixed(2)}
+`; 
+        const blob = new Blob([invoiceText], { type: 'text/plain' }); 
+        const link = document.createElement('a'); 
+        link.href = URL.createObjectURL(blob); 
+        link.download = `Invoice-${shipment.id}.txt`; 
+        link.click(); 
+        URL.revokeObjectURL(link.href); 
+    };
+
+
+    // --- USER MANAGEMENT LOGIC (NEW) ---
+
+    const showUsersListModal = () => {
+        const approvedUsers = loadState(APPROVED_USERS_KEY, []);
+        // Add owner manually for completeness
+        const owner = { 
+            name: 'WMS Owner', 
+            email: 'Stockify@infosoft.com', 
+            role: 'owner', 
+            registeredAt: Date.now() - (365 * 24 * 60 * 60 * 1000) // Mock initial date
+        };
+        const allUsers = [owner, ...approvedUsers];
+
+        const userRows = allUsers.map(user => `
+            <tr class="border-b hover:bg-indigo-50 transition duration-150 cursor-pointer user-row" data-user-id="${esc(user.email)}">
+                <td class="py-3 px-4 font-semibold text-gray-800 break-all">${esc(user.email)}</td>
+                <td class="py-3 px-4 text-gray-600">${esc(user.name || 'User')}</td>
+                <td class="py-3 px-4 text-xs text-gray-500">${user.role === 'owner' ? 'Owner' : 'User'}</td>
+                <td class="py-3 px-4 text-sm text-right">${new Date(user.registeredAt || Date.now()).toLocaleDateString()}</td>
+            </tr>
+        `).join('');
+
+        const content = `
+            <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full text-left p-6">
+                <h3 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">All Registered Users (${allUsers.length})</h3>
+                <div class="max-h-[70vh] overflow-y-auto custom-scrollbar">
+                    <table class="min-w-full text-sm">
+                        <thead class="sticky top-0 bg-indigo-100 text-left text-indigo-700 shadow-sm">
+                            <tr>
+                                <th class="py-3 px-4">ID / Email</th>
+                                <th class="py-3 px-4">Name</th>
+                                <th class="py-3 px-4">Role</th>
+                                <th class="py-3 px-4 text-right">Registered</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${userRows}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="flex justify-end mt-4">
+                    <button onclick="hideModal()" class="px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Close</button>
+                </div>
+            </div>`;
+        
+        showModal(content);
+        
+        // Attach listener for opening history
+        document.querySelectorAll('.user-row').forEach(row => {
+            row.addEventListener('click', (e) => {
+                const userId = e.currentTarget.dataset.userId;
+                hideModal(); // Close user list modal
+                showUserHistoryModal(userId); // Open history modal
+            });
+        });
+    };
+
+    const showUserHistoryModal = (userId) => {
+        const state = loadState(STORAGE_KEY, INITIAL_STATE);
+
+        // 1. Filter Shipments (Orders)
+        const userShipments = state.shipments.filter(s => s.createdByUserId === userId).sort((a, b) => b.shipDate - a.shipDate);
+        const shipmentsHtml = userShipments.length > 0 ? userShipments.map(s => {
+            const statusColor = s.paymentStatus === 'Paid' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700';
+            return `<div class="p-3 border-b flex justify-between items-center">
+                <div>
+                    <span class="font-bold text-green-800">${esc(s.sku)} x${s.qty}</span> to ${esc(s.receiver)}
+                    <div class="text-xs text-gray-500">Order ID: ${esc(s.id)} | Shipped: ${new Date(s.shipDate).toLocaleDateString()}</div>
+                </div>
+                <span class="px-2 py-0.5 text-xs font-semibold rounded-full ${statusColor}">${s.paymentStatus}</span>
+            </div>`;
+        }).join('') : '<p class="p-3 text-gray-500 text-center">No shipments recorded for this user.</p>';
+        
+        // 2. Filter Logs (Other Activities)
+        const userLogs = state.log.filter(l => l.userId === userId).sort((a, b) => b.ts - a.ts);
+        const logsHtml = userLogs.length > 0 ? userLogs.map(l => `
+            <div class="p-3 border-b text-sm">
+                <span class="text-xs text-gray-500">${new Date(l.ts).toLocaleString()} - </span>
+                <span class="font-medium ${l.type === 'error' ? 'text-red-600' : 'text-gray-800'}">${esc(l.text)}</span>
+            </div>
+        `).join('') : '<p class="p-3 text-gray-500 text-center">No log activities found for this user.</p>';
+
+
+        const content = `
+            <div class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full text-left p-6">
+                <h3 class="text-2xl font-bold text-gray-800 mb-4 border-b pb-2">Activity History: ${esc(userId)}</h3>
+                
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- Orders/Shipments -->
+                    <div class="bg-gray-50 p-4 rounded-xl shadow-inner border border-green-200">
+                        <h4 class="text-xl font-bold text-green-700 mb-3">Orders Placed (${userShipments.length})</h4>
+                        <div class="max-h-96 overflow-y-auto custom-scrollbar">
+                            ${shipmentsHtml}
+                        </div>
+                    </div>
+
+                    <!-- Logs/Activities -->
+                    <div class="bg-gray-50 p-4 rounded-xl shadow-inner border border-blue-200">
+                        <h4 class="text-xl font-bold text-blue-700 mb-3">Other Activities (${userLogs.length})</h4>
+                        <div class="max-h-96 overflow-y-auto custom-scrollbar">
+                            ${logsHtml}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="flex justify-end mt-6">
+                    <button id="back-to-users-btn" class="px-4 py-2 bg-indigo-600 text-white rounded-lg btn-glow">← Back to Users List</button>
+                    <button onclick="hideModal()" class="ml-3 px-4 py-2 bg-gray-200 text-gray-800 rounded-lg">Close</button>
+                </div>
+            </div>`;
+        
+        showModal(content);
+        
+        document.getElementById('back-to-users-btn').addEventListener('click', () => {
+            hideModal();
+            showUsersListModal();
+        });
+    };
+
+    // Initial Render
+    renderApp();
+  
+
+// --- ADDED FROM HTML2: resetState (to allow full reset) ---
+function resetState() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(INITIAL_STATE));
+      renderApp();
+    }
+
+// --- End added functions ---
+
+</script>
+</body>
+
+</html>

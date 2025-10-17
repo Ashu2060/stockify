@@ -1,0 +1,92 @@
+{
+  "stockify_state_v1": {
+    "inventory": [
+      {
+        "sku": "SKU-001",
+        "name": "Blue T-Shirt",
+        "qty": 120,
+        "bin": "A1",
+        "seller": "Fashion Corp",
+        "transportation": "TC-54321",
+        "expiry": null,
+        "price": 499
+      },
+      {
+        "sku": "SKU-005",
+        "name": "black-water",
+        "qty": 9999990,
+        "bin": "A1",
+        "seller": "cock",
+        "transportation": "TC-001",
+        "expiry": "2024-11-02",
+        "price": 80
+      }
+    ],
+    "shipments": [
+      {
+        "id": "SHIP-1760701036764",
+        "sku": "SKU-005",
+        "qty": 10,
+        "name": "black-water",
+        "receiver": "ms.miki",
+        "destination": "ccscds",
+        "seller": "cock",
+        "transportation": "asdfghjkl",
+        "shipDate": 1760701036764,
+        "deliveryDate": null,
+        "createdByUserId": "milk@infosoft.com",
+        "status": "Shipped",
+        "paymentStatus": "Unpaid"
+      }
+    ],
+    "log": [
+      {
+        "ts": 1760701045435,
+        "text": "[USER] Order created (COD): SKU-005 x10. Payment pending.",
+        "type": "info",
+        "userId": "milk@infosoft.com"
+      },
+      {
+        "ts": 1760701039009,
+        "text": "[USER] Order confirmed and stock reserved for SKU-005 x10.",
+        "type": "info",
+        "userId": "milk@infosoft.com"
+      },
+      {
+        "ts": 1760700970833,
+        "text": "[OWNER] NEW Product received: 10000000 x SKU-005",
+        "type": "info",
+        "userId": "Stockify@infosoft.com"
+      },
+      {
+        "ts": 1760700519695,
+        "text": "[OWNER] Approved new user: milk@infosoft.com",
+        "type": "info",
+        "userId": "Stockify@infosoft.com"
+      },
+      {
+        "ts": 1760700353187,
+        "text": "[OWNER] Approved new user: stockify@infosoft.com",
+        "type": "info",
+        "userId": "Stockify@infosoft.com"
+      }
+    ]
+  },
+  "stockify_pending_users_v1": [],
+  "stockify_approved_users_v1": [
+    {
+      "name": "ashutosh",
+      "email": "stockify@infosoft.com",
+      "password": "fight-cl",
+      "role": "user",
+      "registeredAt": 1760700334452
+    },
+    {
+      "name": "ashutosh",
+      "email": "milk@infosoft.com",
+      "password": "fight-cl",
+      "role": "user",
+      "registeredAt": 1760700501533
+    }
+  ]
+}
